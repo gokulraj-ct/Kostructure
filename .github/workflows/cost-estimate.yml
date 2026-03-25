@@ -1,0 +1,104 @@
+name: Terraform Cost Estimate
+
+on:
+  pull_request:
+    paths:
+      - '**.tf'
+      - '**.tfvars'
+
+jobs:
+  estimate-cost:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: read
+    
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      
+      - name: Find Terraform files
+        id: find-files
+        run: |
+          FILES=$(find . -name "*.tf" -type f | grep -v ".terraform" | head -20)
+          echo "Found Terraform files:"
+          echo "$FILES"
+          echo "files<<EOF" >> $GITHUB_OUTPUT
+          echo "$FILES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+      
+      - name: Estimate costs
+        id: estimate
+        run: |
+          # Install dependencies
+          sudo apt-get update && sudo apt-get install -y jq curl
+          
+          # Prepare files for API
+          FILES_JSON="[]"
+          while IFS= read -r file; do
+            if [ -n "$file" ] && [ -f "$file" ]; then
+              CONTENT=$(cat "$file" | jq -Rs .)
+              NAME=$(basename "$file")
+              FILES_JSON=$(echo "$FILES_JSON" | jq --arg name "$NAME" --argjson content "$CONTENT" '. += [{"name": $name, "content": $content}]')
+            fi
+          done <<< "${{ steps.find-files.outputs.files }}"
+          
+          echo "Sending to Kostructure API..."
+          
+          # Call Kostructure API (replace with your deployed URL)
+          RESPONSE=$(curl -s -X POST https://your-kostructure-api.com/api/v1/estimate \
+            -H "Content-Type: application/json" \
+            -d "{\"files\": $FILES_JSON}" || echo '{"error": "API call failed"}')
+          
+          echo "response=$RESPONSE" >> $GITHUB_OUTPUT
+          
+          # Parse response
+          TOTAL_COST=$(echo "$RESPONSE" | jq -r '.total_monthly_cost // 0')
+          REGION=$(echo "$RESPONSE" | jq -r '.region // "us-east-1"')
+          RESOURCE_COUNT=$(echo "$RESPONSE" | jq -r '.resource_count // 0')
+          
+          echo "total_cost=$TOTAL_COST" >> $GITHUB_OUTPUT
+          echo "region=$REGION" >> $GITHUB_OUTPUT
+          echo "resource_count=$RESOURCE_COUNT" >> $GITHUB_OUTPUT
+      
+      - name: Post PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const response = ${{ steps.estimate.outputs.response }};
+            const totalCost = '${{ steps.estimate.outputs.total_cost }}';
+            const region = '${{ steps.estimate.outputs.region }}';
+            const resourceCount = '${{ steps.estimate.outputs.resource_count }}';
+            
+            let comment = '## 💰 Kostructure Cost Estimate\n\n';
+            
+            if (response.error) {
+              comment += `⚠️ **Error**: ${response.error}\n\n`;
+              comment += 'Please check your Terraform files or contact support.';
+            } else {
+              comment += `### Monthly Cost: **$${parseFloat(totalCost).toFixed(2)}**\n\n`;
+              comment += `📍 **Region**: ${region}\n`;
+              comment += `📦 **Resources**: ${resourceCount}\n\n`;
+              
+              if (response.breakdown && response.breakdown.length > 0) {
+                comment += '### Resource Breakdown\n\n';
+                comment += '| Resource | Type | Monthly Cost |\n';
+                comment += '|----------|------|-------------|\n';
+                response.breakdown.forEach(item => {
+                  comment += `| ${item.resource} | ${item.type} | $${item.monthly_cost.toFixed(2)} |\n`;
+                });
+                comment += '\n';
+              }
+              
+              comment += '---\n';
+              comment += '*Estimated by [Kostructure](https://github.com/your-org/kostructure)*';
+            }
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
